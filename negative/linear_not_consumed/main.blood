@@ -1,0 +1,10 @@
+namespace neg
+
+pub linear struct ValidatedWorkload {
+    pub gpus_by_time: u64,
+}
+
+pub fn bad_drop() -> u64 {
+    let w = ValidatedWorkload { gpus_by_time: 2u64 }
+    0u64
+}

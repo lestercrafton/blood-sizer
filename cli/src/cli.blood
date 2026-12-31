@@ -1,0 +1,66 @@
+namespace cli
+
+priv const MAX_LINE: u64 = 65536u64
+
+priv fn write_result(res: core.SizeResult, mut output: std.bytes.Bytes) {
+    output.push_str(std.json.encode(res))
+    output.push_byte(10u8)
+}
+
+priv fn trim_end(line: [u8]) -> u64 {
+    let end = line.len()
+    while end > 0u64 && (line[end - 1u64] == 10u8 || line[end - 1u64] == 13u8 || line[end - 1u64] == 32u8 || line[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn emit_line(line: [u8], oversized: bool, mut output: std.bytes.Bytes) {
+    let res = if oversized {
+        core.invalid("input_too_large")
+    } else {
+        let end = trim_end(line)
+        if end == 0u64 {
+            core.invalid("empty_input")
+        } else {
+            core.eval_json_bytes(line[0..end])
+        }
+    }
+    write_result(res, mut output)
+}
+
+priv fn scan_lines(input: [u8], mut dropping: bool, mut output: std.bytes.Bytes) -> u64 {
+    let start: u64 = 0u64
+    while start < input.len() {
+        let end = input.find_byte(start, input.len(), 10u8)
+        let long = dropping || end - start > MAX_LINE
+        if end == input.len() {
+            dropping = long
+            return if long { end } else { start }
+        }
+        emit_line(input[start..end], long, mut output)
+        dropping = false
+        start = end + 1u64
+    }
+    start
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(MAX_LINE + 1u64)
+    let output = std.bytes.Bytes.new()
+    let dropping = false
+    let saw_any = false
+    while std.sys.Stdio.read_in(mut input)? > 0u64 {
+        saw_any = true
+        let consumed = scan_lines(input, mut dropping, mut output)
+        input.consume(consumed)
+        if !output.is_empty() {
+            std.sys.Stdio.write_out(output)?
+            output.clear()
+        }
+    }
+    if dropping || !input.is_empty() || !saw_any {
+        emit_line(input, dropping, mut output)
+        std.sys.Stdio.write_out(output)?
+    }
+}

@@ -1,0 +1,8 @@
+.blood/
+dist/
+*.wasm
+*-native
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store

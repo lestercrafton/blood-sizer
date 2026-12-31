@@ -1,0 +1,227 @@
+namespace core
+
+// Strict RFC 8259 / RFC 7493 JSON validation pre-pass for blood-sizer v0.2.0.
+// Rejects invalid UTF-8, lone UTF-16 surrogates, duplicate keys (including \uXXXX),
+// unknown fields on SizeRequest / OfferSpec, nesting > MAX_JSON_DEPTH, and > MAX_OFFERS arrays.
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { .Some((b - 48u8).to_u32()) }
+    else if b >= 65u8 && b <= 70u8 { .Some((b - 55u8).to_u32()) }
+    else if b >= 97u8 && b <= 102u8 { .Some((b - 87u8).to_u32()) }
+    else { .None }
+}
+
+priv fn parse_hex4(raw: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > raw.len() { return .None }
+    let a = match hex_val(raw[pos]) { .Some(v) => v, .None => return .None }
+    let b = match hex_val(raw[pos + 1u64]) { .Some(v) => v, .None => return .None }
+    let c = match hex_val(raw[pos + 2u64]) { .Some(v) => v, .None => return .None }
+    let d = match hex_val(raw[pos + 3u64]) { .Some(v) => v, .None => return .None }
+    .Some((a << 12u32) | (b << 8u32) | (c << 4u32) | d)
+}
+
+pub fn check_surrogates(raw: [u8]) -> Option<str> {
+    let n = raw.len()
+    let i: u64 = 0u64
+    let in_str = false
+    while i < n {
+        let b = raw[i]
+        if !in_str {
+            if b == 34u8 { in_str = true }
+            i += 1u64
+        } else if b == 34u8 {
+            in_str = false
+            i += 1u64
+        } else if b == 92u8 {
+            if i + 1u64 >= n { return .Some("bad_json") }
+            let esc = raw[i + 1u64]
+            if esc == 117u8 {
+                let unit = match parse_hex4(raw, i + 2u64) {
+                    .Some(v) => v,
+                    .None => return .Some("bad_json"),
+                }
+                if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
+                    return .Some("lone_surrogate")
+                }
+                if unit >= 0xD800u32 && unit <= 0xDBFFu32 {
+                    if i + 12u64 > n || raw[i + 6u64] != 92u8 || raw[i + 7u64] != 117u8 {
+                        return .Some("lone_surrogate")
+                    }
+                    let low = match parse_hex4(raw, i + 8u64) {
+                        .Some(v) => v,
+                        .None => return .Some("bad_json"),
+                    }
+                    if low < 0xDC00u32 || low > 0xDFFFu32 {
+                        return .Some("lone_surrogate")
+                    }
+                    i += 12u64
+                } else {
+                    i += 6u64
+                }
+            } else {
+                i += 2u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub fn has_invalid_utf8(raw: [u8]) -> bool {
+    let n = raw.len()
+    let i = std.bytes.find_non_ascii(raw, 0u64, n)
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 128u8 {
+            i = std.bytes.find_non_ascii(raw, i, n)
+        } else if b0 >= 194u8 && b0 <= 223u8 {
+            if i + 1u64 >= n { return true }
+            let b1 = raw[i + 1u64]
+            if b1 < 128u8 || b1 > 191u8 { return true }
+            i += 2u64
+        } else if b0 >= 224u8 && b0 <= 239u8 {
+            if i + 2u64 >= n { return true }
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if b1 < 128u8 || b1 > 191u8 || b2 < 128u8 || b2 > 191u8 { return true }
+            if b0 == 224u8 && b1 < 160u8 { return true }
+            if b0 == 237u8 && b1 >= 160u8 { return true }
+            i += 3u64
+        } else if b0 >= 240u8 && b0 <= 244u8 {
+            if i + 3u64 >= n { return true }
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            let b3 = raw[i + 3u64]
+            if b1 < 128u8 || b1 > 191u8 || b2 < 128u8 || b2 > 191u8 || b3 < 128u8 || b3 > 191u8 { return true }
+            if b0 == 240u8 && b1 < 144u8 { return true }
+            if b0 == 244u8 && b1 >= 144u8 { return true }
+            i += 4u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_dup_key(mut keys: Vec<str>, move key: str) -> bool {
+    let n = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if keys[i] == key { return true }
+        i += 1u64
+    }
+    keys.push(move key)
+    false
+}
+
+priv fn is_root_field(name: str) -> bool {
+    name == "op" || name == "items" || name == "sec_per_item" || name == "available_hours" || name == "needed_vram_gb" || name == "offers"
+}
+
+priv fn is_offer_field(name: str) -> bool {
+    name == "gpus" || name == "vram_gb" || name == "price_millicents"
+}
+
+priv fn check_offer_obj(mut cur: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if cur.kind()? != .Object { return .Some("bad_json") }
+    let keys: Vec<str> = []
+    loop {
+        match cur.next_field()? {
+            .None => break,
+            .Some(f) => {
+                let name = f.key_str()?
+                if !is_offer_field(name) { return .Some("unknown_field") }
+                if has_dup_key(mut keys, move name) { return .Some("duplicate_key") }
+                let v = f.value
+                if v.kind()? != .Number { return .Some("bad_json") }
+                let _ = v.as_u64()?
+            },
+        }
+    }
+    .None
+}
+
+priv fn check_offers_array(mut cur: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if cur.kind()? != .Array { return .Some("bad_json") }
+    let count: u64 = 0u64
+    loop {
+        match cur.next_elem()? {
+            .None => break,
+            .Some(elem) => {
+                count += 1u64
+                if count > MAX_OFFERS { return .Some("too_many_offers") }
+                let e = elem
+                match check_offer_obj(mut e)? {
+                    .Some(err) => return .Some(err),
+                    .None => {},
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn check_request_inner(raw: [u8]) -> Option<str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    if cur.kind()? != .Object { return .Some("bad_json") }
+    let keys: Vec<str> = []
+    loop {
+        match cur.next_field()? {
+            .None => break,
+            .Some(f) => {
+                let name = f.key_str()?
+                if !is_root_field(name) { return .Some("unknown_field") }
+                let is_offers = name == "offers"
+                let is_op = name == "op"
+                if has_dup_key(mut keys, move name) { return .Some("duplicate_key") }
+                let v = f.value
+                if is_offers {
+                    match check_offers_array(mut v)? {
+                        .Some(err) => return .Some(err),
+                        .None => {},
+                    }
+                } else if is_op {
+                    if v.kind()? != .Str { return .Some("bad_json") }
+                    let _ = v.as_str()?
+                } else {
+                    if v.kind()? != .Number { return .Some("bad_json") }
+                    let _ = v.as_u64()?
+                }
+            },
+        }
+    }
+    .None
+}
+
+pub fn eval_json_bytes(raw: [u8]) -> SizeResult {
+    if has_invalid_utf8(raw) { return invalid("invalid_utf8") }
+    match check_surrogates(raw) {
+        .Some(code) => return invalid(code),
+        .None => {},
+    }
+    let check_err: Option<str> = try {
+        check_request_inner(raw)?
+    } catch {
+        b => {
+            let _ = b.offset()
+            .Some("bad_json")
+        },
+    }
+    match check_err {
+        .Some(code) => return invalid(code),
+        .None => {},
+    }
+    let decoded: Option<SizeRequest> = try {
+        .Some(std.json.decode_bytes<SizeRequest>(raw)?)
+    } catch {
+        b => {
+            let _ = b.offset()
+            .None
+        },
+    }
+    match decoded {
+        .Some(req) => size_workload(req),
+        .None => invalid("bad_json"),
+    }
+}

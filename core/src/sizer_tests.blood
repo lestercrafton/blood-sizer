@@ -1,0 +1,175 @@
+namespace core
+
+test "film restoration batch selects fitting offer with ceiling math" {
+    let offers: Vec<OfferSpec> = []
+    offers.push(OfferSpec { gpus: 4u64, vram_gb: 24u64, price_millicents: 45000u64 })
+    offers.push(OfferSpec { gpus: 8u64, vram_gb: 80u64, price_millicents: 160000u64 })
+    let r = size_workload(SizeRequest {
+        op: "size_workload",
+        items: 500u64,
+        sec_per_item: 2400u64,
+        available_hours: 72u64,
+        needed_vram_gb: 16u64,
+        offers,
+    })
+    assert r.ok && r.gpus == 5u64 && r.gpus_by_time == 5u64 && r.total_work_hours == 333u64
+    assert r.has_offer && r.chosen_index == 1u64 && r.reason_code == "fits_offer"
+    assert r.wall_hours == 67u64 && r.fleet_gpus == 12u64 && r.per_gpu_vram_gb == 80u64
+    assert r.hourly_cost_millicents == 800000u64 && r.total_cost_millicents == 53600000u64
+}
+
+test "council meeting transcription falls back to RTX 4090 when list is empty" {
+    let r = size_workload(SizeRequest {
+        op: "size_workload",
+        items: 3000u64,
+        sec_per_item: 360u64,
+        available_hours: 168u64,
+        needed_vram_gb: 12u64,
+        offers: [],
+    })
+    assert r.ok && r.gpus == 2u64 && r.hours == 168u64 && r.total_work_hours == 300u64
+    assert r.wall_hours == 150u64 && r.utilization_bps == 10000u64
+    assert !r.has_offer && r.fallback_model == "RTX 4090" && r.reason_code == "fallback_common_gpu"
+}
+
+test "70B FP16 model VRAM picks two 80 GB A100 GPUs" {
+    let offers: Vec<OfferSpec> = []
+    offers.push(OfferSpec { gpus: 4u64, vram_gb: 24u64, price_millicents: 45000u64 })
+    offers.push(OfferSpec { gpus: 8u64, vram_gb: 80u64, price_millicents: 160000u64 })
+    let r = size_workload(SizeRequest {
+        op: "size_workload",
+        items: 0u64,
+        sec_per_item: 0u64,
+        available_hours: 24u64,
+        needed_vram_gb: 154u64,
+        offers,
+    })
+    assert r.ok && r.gpus == 2u64 && r.gpus_by_vram == 2u64 && r.has_offer && r.chosen_index == 1u64
+    assert r.wall_hours == 24u64 && r.total_cost_millicents == 7680000u64
+}
+
+test "discrete-ceiling cost ranking avoids 21.6 pct overpayment trap" {
+    let offers: Vec<OfferSpec> = []
+    offers.push(OfferSpec { gpus: 8u64, vram_gb: 24u64, price_millicents: 100000u64 })
+    offers.push(OfferSpec { gpus: 8u64, vram_gb: 80u64, price_millicents: 120000u64 })
+    let r = size_workload(SizeRequest {
+        op: "size_workload",
+        items: 73u64,
+        sec_per_item: 3600u64,
+        available_hours: 24u64,
+        needed_vram_gb: 120u64,
+        offers,
+    })
+    assert r.ok && r.has_offer && r.chosen_index == 0u64 && r.gpus == 5u64
+    assert r.wall_hours == 15u64 && r.hourly_cost_millicents == 500000u64
+    assert r.total_cost_millicents == 7500000u64
+}
+
+test "tie-breaking prefers lower hourly, fewer GPUs, then higher VRAM" {
+    let o1: Vec<OfferSpec> = []
+    o1.push(OfferSpec { gpus: 4u64, vram_gb: 24u64, price_millicents: 100000u64 })
+    o1.push(OfferSpec { gpus: 4u64, vram_gb: 80u64, price_millicents: 100000u64 })
+    let r1 = size_workload(SizeRequest { op: "size_workload", items: 12u64, sec_per_item: 3600u64, available_hours: 12u64, needed_vram_gb: 80u64, offers: o1 })
+    assert r1.ok && r1.chosen_index == 1u64
+
+    let o2: Vec<OfferSpec> = []
+    o2.push(OfferSpec { gpus: 8u64, vram_gb: 40u64, price_millicents: 50000u64 })
+    o2.push(OfferSpec { gpus: 4u64, vram_gb: 80u64, price_millicents: 100000u64 })
+    let r2 = size_workload(SizeRequest { op: "size_workload", available_hours: 10u64, needed_vram_gb: 80u64, offers: o2 })
+    assert r2.ok && r2.chosen_index == 1u64 && r2.gpus == 1u64
+
+    let o3: Vec<OfferSpec> = []
+    o3.push(OfferSpec { gpus: 4u64, vram_gb: 80u64, price_millicents: 100000u64 })
+    o3.push(OfferSpec { gpus: 4u64, vram_gb: 141u64, price_millicents: 100000u64 })
+    let r3 = size_workload(SizeRequest { op: "size_workload", available_hours: 10u64, needed_vram_gb: 80u64, offers: o3 })
+    assert r3.ok && r3.chosen_index == 1u64 && r3.per_gpu_vram_gb == 141u64
+}
+
+test "rejects incomplete batch spec even when VRAM is provided" {
+    let r1 = size_workload(SizeRequest { op: "size_workload", items: 500u64, sec_per_item: 0u64, available_hours: 24u64, needed_vram_gb: 24u64, offers: [] })
+    assert !r1.ok && r1.reason_code == "incomplete_batch_spec"
+    let r2 = size_workload(SizeRequest { op: "size_workload", items: 0u64, sec_per_item: 3600u64, available_hours: 24u64, needed_vram_gb: 24u64, offers: [] })
+    assert !r2.ok && r2.reason_code == "incomplete_batch_spec"
+}
+
+test "rejects empty workload, missing hours, bad op, and GPU overflow" {
+    assert !size_workload(SizeRequest { op: "size_workload", offers: [] }).ok
+    assert size_workload(SizeRequest { op: "size_workload", offers: [] }).reason_code == "empty_workload"
+    assert size_workload(SizeRequest { op: "size_workload", items: 10u64, sec_per_item: 3600u64, available_hours: 0u64, offers: [] }).reason_code == "missing_hours"
+    assert size_workload(SizeRequest { op: "size_workload", items: 500000u64, sec_per_item: 3600u64, available_hours: 1u64, offers: [] }).reason_code == "exceeds_max_gpus"
+    assert size_workload(SizeRequest { op: "wrong", items: 1u64, sec_per_item: 60u64, available_hours: 1u64, offers: [] }).reason_code == "bad_op"
+}
+
+test "reports no_single_offer_fits and sums valid fleet_gpus" {
+    let offers: Vec<OfferSpec> = []
+    offers.push(OfferSpec { gpus: 4u64, vram_gb: 24u64, price_millicents: 45000u64 })
+    offers.push(OfferSpec { gpus: 8u64, vram_gb: 80u64, price_millicents: 160000u64 })
+    offers.push(OfferSpec { gpus: 0u64, vram_gb: 80u64, price_millicents: 1000u64 })
+    let r = size_workload(SizeRequest {
+        op: "size_workload",
+        items: 1200u64,
+        sec_per_item: 3600u64,
+        available_hours: 72u64,
+        needed_vram_gb: 16u64,
+        offers,
+    })
+    assert r.ok && !r.has_offer && r.gpus == 17u64 && r.fleet_gpus == 12u64 && r.reason_code == "no_single_offer_fits"
+}
+
+test "default zero vram maps to 24 GB" {
+    let offers: Vec<OfferSpec> = []
+    offers.push(OfferSpec { gpus: 2u64, vram_gb: 0u64, price_millicents: 50000u64 })
+    let r = size_workload(SizeRequest { op: "size_workload", available_hours: 4u64, needed_vram_gb: 48u64, offers })
+    assert r.ok && r.has_offer && r.gpus == 2u64 && r.per_gpu_vram_gb == 24u64
+}
+
+test "free offer wins with zero total cost" {
+    let offers: Vec<OfferSpec> = []
+    offers.push(OfferSpec { gpus: 4u64, vram_gb: 80u64, price_millicents: 100000u64 })
+    offers.push(OfferSpec { gpus: 2u64, vram_gb: 24u64, price_millicents: 0u64 })
+    let r = size_workload(SizeRequest { op: "size_workload", items: 10u64, sec_per_item: 3600u64, available_hours: 10u64, needed_vram_gb: 24u64, offers })
+    assert r.ok && r.has_offer && r.chosen_index == 1u64 && r.total_cost_millicents == 0u64
+}
+
+test "ping returns ok pong" {
+    let r = size_workload(SizeRequest { op: "ping", offers: [] })
+    assert r.ok && r.status == "ok" && r.reason_code == "pong"
+}
+
+test "strict json rejects unicode-escaped duplicate key" {
+    let r = eval_json_bytes("{\"op\":\"size_workload\",\"needed_vram_gb\":24,\"\\u006eeeded_vram_gb\":240,\"offers\":[]}")
+    assert !r.ok && r.reason_code == "duplicate_key"
+}
+
+test "strict json rejects unknown root and offer fields" {
+    let r1 = eval_json_bytes("{\"op\":\"size_workload\",\"needed_vram_gb\":24,\"extra\":1,\"offers\":[]}")
+    assert !r1.ok && r1.reason_code == "unknown_field"
+    let r2 = eval_json_bytes("{\"op\":\"size_workload\",\"needed_vram_gb\":24,\"offers\":[{\"gpus\":1,\"vram_gb\":24,\"price_millicents\":100,\"region\":\"us\"}]}")
+    assert !r2.ok && r2.reason_code == "unknown_field"
+}
+
+test "strict json rejects lone UTF-16 surrogate" {
+    let r = eval_json_bytes("{\"op\":\"size_workload\\uD800\",\"needed_vram_gb\":24,\"offers\":[]}")
+    assert !r.ok && r.reason_code == "lone_surrogate"
+}
+
+test "large product executes without u64 overflow" {
+    let r = size_workload(SizeRequest {
+        op: "size_workload",
+        items: 10000000u64,
+        sec_per_item: 86400u64,
+        available_hours: 50000u64,
+        offers: [],
+    })
+    assert r.ok && r.gpus == 4800u64 && r.total_work_hours == 240000000u64
+}
+
+test "linear ValidatedWorkload direct consumption" {
+    match validate_workload("size_workload", 24u64, 3600u64, 24u64, 0u64) {
+        .Ready(w) => {
+            let r = size_validated(move w, [])
+            assert r.ok && r.gpus == 1u64 && r.utilization_bps == 10000u64
+        },
+        .Invalid(_) => assert false,
+    }
+}

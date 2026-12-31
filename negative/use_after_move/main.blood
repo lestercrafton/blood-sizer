@@ -1,0 +1,17 @@
+namespace neg
+
+pub linear struct ValidatedWorkload {
+    pub gpus_by_time: u64,
+}
+
+priv fn consume(move w: ValidatedWorkload) -> u64 {
+    let ValidatedWorkload { gpus_by_time } = move w
+    gpus_by_time
+}
+
+pub fn bad_reuse() -> u64 {
+    let w = ValidatedWorkload { gpus_by_time: 2u64 }
+    let a = consume(move w)
+    let b = consume(move w)
+    a + b
+}

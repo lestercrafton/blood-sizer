@@ -1,0 +1,5 @@
+namespace neg
+
+pub fn main() needs { std.sys.Fs } {
+    let _ = std.sys.Fs.exists("/etc/hosts")
+}

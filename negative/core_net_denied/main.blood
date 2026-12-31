@@ -1,0 +1,5 @@
+namespace neg
+
+pub fn main() needs { std.sys.Net } {
+    let _ = 0u64
+}
