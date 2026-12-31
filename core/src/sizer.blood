@@ -1,8 +1,9 @@
 namespace core
 
 // Zero-capability deterministic integer GPU workload, VRAM, and marketplace offer sizer.
-// v0.2.0: linear ValidatedWorkload state, true batch-completion cost ranking,
-// incomplete-batch guard, fleet GPU aggregation, and strict RFC 8259 / 7493 JSON checks.
+// v0.3.0: linear ValidatedWorkload state, true batch-completion cost ranking,
+// incomplete-batch guard, fleet GPU aggregation, O(1) streaming offer accumulator,
+// u32 bitmask single-pass Cursor parser, and direct Bytes JSON serialization.
 
 pub const MAX_ITEMS: u64 = 10000000u64
 pub const MAX_SEC_PER_ITEM: u64 = 86400u64
@@ -14,7 +15,7 @@ pub const MAX_PRICE: u64 = 1000000000u64
 pub const MAX_JSON_DEPTH: u64 = 16u64
 
 // Compile-time linear type-state token: only validate_workload() constructs it,
-// and size_validated() must consume it exactly once.
+// and size_validated() / size_streaming_finish() must consume it exactly once.
 pub linear struct ValidatedWorkload {
     pub has_batch: bool,
     pub has_vram: bool,
@@ -63,6 +64,35 @@ pub struct SizeResult {
     pub fleet_gpus: u64 = 0u64,
 }
 
+// Register-only O(1) accumulator for streaming offer selection (zero heap allocation).
+pub struct OfferFold {
+    pub count: u64,
+    pub fleet_gpus: u64,
+    pub found: bool,
+    pub best_idx: u64,
+    pub best_total: u64,
+    pub best_hourly: u64,
+    pub best_gpus: u64,
+    pub best_vram_gpus: u64,
+    pub best_wall: u64,
+    pub best_card_vram: u64,
+}
+
+pub fn new_offer_fold() -> OfferFold {
+    OfferFold {
+        count: 0u64,
+        fleet_gpus: 0u64,
+        found: false,
+        best_idx: 0u64,
+        best_total: 0u64,
+        best_hourly: 0u64,
+        best_gpus: 0u64,
+        best_vram_gpus: 0u64,
+        best_wall: 0u64,
+        best_card_vram: 0u64,
+    }
+}
+
 pub fn ceil_div(num: u64, den: u64) -> u64 {
     if num == 0u64 { return 0u64 }
     (num - 1u64) / den + 1u64
@@ -106,6 +136,15 @@ pub fn validate_workload(
     needed_vram_gb: u64,
 ) -> ValidateOutcome {
     if op != "size_workload" { return .Invalid(invalid("bad_op")) }
+    validate_scalars(items, sec_per_item, available_hours, needed_vram_gb)
+}
+
+pub fn validate_scalars(
+    items: u64,
+    sec_per_item: u64,
+    available_hours: u64,
+    needed_vram_gb: u64,
+) -> ValidateOutcome {
     if items > MAX_ITEMS { return .Invalid(invalid("items_out_of_range")) }
     if sec_per_item > MAX_SEC_PER_ITEM { return .Invalid(invalid("sec_per_item_out_of_range")) }
     if available_hours > MAX_HOURS { return .Invalid(invalid("hours_out_of_range")) }
@@ -152,6 +191,40 @@ pub fn offer_beats(
     cand_vram > best_vram
 }
 
+pub fn fold_offer(
+    mut acc: OfferFold,
+    w: ValidatedWorkload,
+    gpus: u64,
+    vram_gb: u64,
+    price_millicents: u64,
+) -> OfferFold {
+    let idx = acc.count
+    acc.count += 1u64
+    if gpus > 0u64 && gpus <= MAX_GPUS && price_millicents <= MAX_PRICE {
+        acc.fleet_gpus += gpus
+        let card_vram = effective_vram(vram_gb)
+        let by_vram = if w.has_vram { ceil_div(w.needed_vram_gb, card_vram) } else { 1u64 }
+        let need = max2(1u64, max2(w.gpus_by_time, by_vram))
+        if need <= gpus && need <= MAX_GPUS {
+            let wall_hours = if w.has_batch { ceil_div(w.work_seconds, need * 3600u64) } else { w.hours }
+            let billable_hours = if wall_hours > 0u64 { wall_hours } else { 1u64 }
+            let hourly = need * price_millicents
+            let total = hourly * billable_hours
+            if !acc.found || offer_beats(total, hourly, need, card_vram, acc.best_total, acc.best_hourly, acc.best_gpus, acc.best_card_vram) {
+                acc.found = true
+                acc.best_idx = idx
+                acc.best_total = total
+                acc.best_hourly = hourly
+                acc.best_gpus = need
+                acc.best_vram_gpus = by_vram
+                acc.best_wall = wall_hours
+                acc.best_card_vram = card_vram
+            }
+        }
+    }
+    acc
+}
+
 pub fn fallback_result(
     has_batch: bool,
     has_vram: bool,
@@ -191,6 +264,74 @@ pub fn fallback_result(
     }
 }
 
+pub fn finish_scalars_fold(
+    has_batch: bool,
+    has_vram: bool,
+    work_seconds: u64,
+    total_work_hours: u64,
+    hours: u64,
+    gpus_by_time: u64,
+    needed_vram_gb: u64,
+    acc: OfferFold,
+) -> SizeResult {
+    if acc.count == 0u64 {
+        return fallback_result(
+            has_batch, has_vram, work_seconds, total_work_hours,
+            hours, gpus_by_time, needed_vram_gb, 0u64, "fallback_common_gpu",
+        )
+    }
+
+    if acc.found {
+        let util = compute_utilization_bps(work_seconds, acc.best_gpus, acc.best_wall)
+        return SizeResult {
+            ok: true,
+            status: "ok",
+            gpus: acc.best_gpus,
+            gpus_by_time,
+            gpus_by_vram: acc.best_vram_gpus,
+            hours,
+            total_work_hours,
+            has_offer: true,
+            chosen_index: acc.best_idx,
+            fallback_model: "",
+            reason_code: "fits_offer",
+            wall_hours: acc.best_wall,
+            hourly_cost_millicents: acc.best_hourly,
+            total_cost_millicents: acc.best_total,
+            per_gpu_vram_gb: acc.best_card_vram,
+            utilization_bps: util,
+            fleet_gpus: acc.fleet_gpus,
+        }
+    }
+
+    fallback_result(
+        has_batch, has_vram, work_seconds, total_work_hours,
+        hours, gpus_by_time, needed_vram_gb, acc.fleet_gpus, "no_single_offer_fits",
+    )
+}
+
+pub fn finish_offer_fold(move w: ValidatedWorkload, acc: OfferFold) -> SizeResult {
+    let ValidatedWorkload {
+        has_batch,
+        has_vram,
+        work_seconds,
+        total_work_hours,
+        hours,
+        gpus_by_time,
+        needed_vram_gb,
+    } = move w
+    finish_scalars_fold(
+        has_batch,
+        has_vram,
+        work_seconds,
+        total_work_hours,
+        hours,
+        gpus_by_time,
+        needed_vram_gb,
+        acc,
+    )
+}
+
 pub fn size_validated(move w: ValidatedWorkload, offers: [OfferSpec]) -> SizeResult {
     let ValidatedWorkload {
         has_batch,
@@ -202,28 +343,14 @@ pub fn size_validated(move w: ValidatedWorkload, offers: [OfferSpec]) -> SizeRes
         needed_vram_gb,
     } = move w
 
-    if offers.len() == 0u64 {
-        return fallback_result(
-            has_batch, has_vram, work_seconds, total_work_hours,
-            hours, gpus_by_time, needed_vram_gb, 0u64, "fallback_common_gpu",
-        )
-    }
-
-    let found = false
-    let fleet_gpus: u64 = 0u64
-    let best_idx: u64 = 0u64
-    let best_total: u64 = 0u64
-    let best_hourly: u64 = 0u64
-    let best_gpus: u64 = 0u64
-    let best_vram_gpus: u64 = 0u64
-    let best_wall: u64 = 0u64
-    let best_card_vram: u64 = 0u64
-
+    let acc = new_offer_fold()
     let i: u64 = 0u64
     while i < offers.len() {
         let o = offers[i]
+        let idx = acc.count
+        acc.count += 1u64
         if o.gpus > 0u64 && o.gpus <= MAX_GPUS && o.price_millicents <= MAX_PRICE {
-            fleet_gpus += o.gpus
+            acc.fleet_gpus += o.gpus
             let card_vram = effective_vram(o.vram_gb)
             let by_vram = if has_vram { ceil_div(needed_vram_gb, card_vram) } else { 1u64 }
             let need = max2(1u64, max2(gpus_by_time, by_vram))
@@ -232,47 +359,32 @@ pub fn size_validated(move w: ValidatedWorkload, offers: [OfferSpec]) -> SizeRes
                 let billable_hours = if wall_hours > 0u64 { wall_hours } else { 1u64 }
                 let hourly = need * o.price_millicents
                 let total = hourly * billable_hours
-                if !found || offer_beats(total, hourly, need, card_vram, best_total, best_hourly, best_gpus, best_card_vram) {
-                    found = true
-                    best_idx = i
-                    best_total = total
-                    best_hourly = hourly
-                    best_gpus = need
-                    best_vram_gpus = by_vram
-                    best_wall = wall_hours
-                    best_card_vram = card_vram
+                if !acc.found || offer_beats(total, hourly, need, card_vram, acc.best_total, acc.best_hourly, acc.best_gpus, acc.best_card_vram) {
+                    acc.found = true
+                    acc.best_idx = idx
+                    acc.best_total = total
+                    acc.best_hourly = hourly
+                    acc.best_gpus = need
+                    acc.best_vram_gpus = by_vram
+                    acc.best_wall = wall_hours
+                    acc.best_card_vram = card_vram
                 }
             }
         }
         i += 1u64
     }
 
-    if found {
-        let util = compute_utilization_bps(work_seconds, best_gpus, best_wall)
-        return SizeResult {
-            ok: true,
-            status: "ok",
-            gpus: best_gpus,
-            gpus_by_time,
-            gpus_by_vram: best_vram_gpus,
-            hours,
+    finish_offer_fold(
+        ValidatedWorkload {
+            has_batch,
+            has_vram,
+            work_seconds,
             total_work_hours,
-            has_offer: true,
-            chosen_index: best_idx,
-            fallback_model: "",
-            reason_code: "fits_offer",
-            wall_hours: best_wall,
-            hourly_cost_millicents: best_hourly,
-            total_cost_millicents: best_total,
-            per_gpu_vram_gb: best_card_vram,
-            utilization_bps: util,
-            fleet_gpus,
-        }
-    }
-
-    fallback_result(
-        has_batch, has_vram, work_seconds, total_work_hours,
-        hours, gpus_by_time, needed_vram_gb, fleet_gpus, "no_single_offer_fits",
+            hours,
+            gpus_by_time,
+            needed_vram_gb,
+        },
+        acc,
     )
 }
 
@@ -283,4 +395,47 @@ pub fn size_workload(req: SizeRequest) -> SizeResult {
         .Invalid(err) => err,
         .Ready(w) => size_validated(move w, req.offers),
     }
+}
+
+// Direct zero-reflection JSON serializer writing straight into a reusable Bytes buffer.
+pub fn write_size_result(res: SizeResult, mut out: std.bytes.Bytes) {
+    if res.ok {
+        out.push_str("{\"ok\":true,\"status\":\"")
+    } else {
+        out.push_str("{\"ok\":false,\"status\":\"")
+    }
+    out.push_str(res.status)
+    out.push_str("\",\"gpus\":")
+    out.push_u64(res.gpus)
+    out.push_str(",\"gpus_by_time\":")
+    out.push_u64(res.gpus_by_time)
+    out.push_str(",\"gpus_by_vram\":")
+    out.push_u64(res.gpus_by_vram)
+    out.push_str(",\"hours\":")
+    out.push_u64(res.hours)
+    out.push_str(",\"total_work_hours\":")
+    out.push_u64(res.total_work_hours)
+    if res.has_offer {
+        out.push_str(",\"has_offer\":true,\"chosen_index\":")
+    } else {
+        out.push_str(",\"has_offer\":false,\"chosen_index\":")
+    }
+    out.push_u64(res.chosen_index)
+    out.push_str(",\"fallback_model\":\"")
+    out.push_str(res.fallback_model)
+    out.push_str("\",\"reason_code\":\"")
+    out.push_str(res.reason_code)
+    out.push_str("\",\"wall_hours\":")
+    out.push_u64(res.wall_hours)
+    out.push_str(",\"hourly_cost_millicents\":")
+    out.push_u64(res.hourly_cost_millicents)
+    out.push_str(",\"total_cost_millicents\":")
+    out.push_u64(res.total_cost_millicents)
+    out.push_str(",\"per_gpu_vram_gb\":")
+    out.push_u64(res.per_gpu_vram_gb)
+    out.push_str(",\"utilization_bps\":")
+    out.push_u64(res.utilization_bps)
+    out.push_str(",\"fleet_gpus\":")
+    out.push_u64(res.fleet_gpus)
+    out.push_str("}\n")
 }

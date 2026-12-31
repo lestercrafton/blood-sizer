@@ -16,29 +16,37 @@ All numbers are author-reported on one host (`linux-x64`, Node `v22.23.5`) and f
   - Batched JSONL WASI: `1,000` lines fed through a single WASI invocation.
   - Native CLI: `1,000` lines piped via `stdin` to the release native binary.
 
-## Results Progression
+## Side-by-Side Comparison (`v0.1.0` -> `v0.2.0` -> `v0.3.0`)
 
-### `v0.1.0` Baseline (Blood `0.0.21`)
+| Metric | `v0.1.0` (Blood `0.0.21`) | `v0.2.0` (Pass 1, `0.0.25`) | `v0.3.0` (Pass 2, `0.0.25`) | Change (`v0.2.0 -> v0.3.0`) |
+| --- | ---: | ---: | ---: | ---: |
+| Conformance | `76 / 120` | `120 / 120` | **`120 / 120`** | Held `100%` |
+| Unit tests / Negative fixtures | `5/5` / none | `16/16` / `4/4` | **`22/22` / `4/4`** | `+6` unit tests |
+| WASM size | `105.90 KiB` | `162.34 KiB` | **`147.48 KiB`** | `-9.2%` (`-14.86 KiB`) |
+| Isolated WASI (8 offers) | `4,013.5 calls/s` | `3,771.0 calls/s` | **`4,285.6 calls/s`** | **`+13.6%`** (`+6.8%` vs `v0.1.0`) |
+| Isolated WASI (32 offers) | — | `3,362.1 calls/s` | **`3,939.7 calls/s`** | **`+17.2%`** |
+| Isolated WASI (64 offers) | `4,031.5 calls/s` | `2,834.0 calls/s` | **`3,749.9 calls/s`** | **`+32.3%`** |
+| Isolated p50 (8 / 32 / 64 offers) | — | `0.0771` / `0.1105` / `0.1536 ms` | **`0.0692` / `0.0840` / `0.1010 ms`** | `-10.2%` / `-24.0%` / `-34.2%` |
+| Batched JSONL WASI (8 offers, 1k lines) | 1 line only | `42,680.8 lines/s` (`23.43 ms`) | **`132,393.6 lines/s` (`7.55 ms`)** | **`3.10x`** |
+| Batched JSONL WASI (64 offers, 1k lines) | 1 line only | `7,861.4 lines/s` (`127.20 ms`) | **`23,222.2 lines/s` (`43.06 ms`)** | **`2.95x`** |
+| Native CLI (8 offers, 1k lines) | 1 line only | `40,310.4 lines/s` (`24.81 ms`) | **`75,421.6 lines/s` (`13.26 ms`)** | **`1.87x`** |
+| Native CLI (64 offers, 1k lines) | 1 line only | `9,625.0 lines/s` (`103.90 ms`) | **`17,625.4 lines/s` (`56.74 ms`)** | **`1.83x`** |
+| RSS | `58.62 MB` | `92.46 MB` | **`73.18 MB`** | **`-20.9%`** |
 
-- **WASM:** `108,439` bytes (`105.90 KiB`), SHA-256 `4d9831a886c79477202f1e1191b250b161c232d39ac09c5b585b21e248978a63`
-- **Imports:** `wasi_snapshot_preview1.{fd_read, fd_write, proc_exit}`
-- **Conformance:** `76 / 120` (`batch_ceiling: 25/25`, `model_vram: 20/20`, `offer_optimization: 0/25`, `validation: 15/20`, `strict_json: 16/20`, `jsonl_stream: 0/10`)
-- **Isolated WASI:** `8` offers **`4,013.5 calls/s`**, `64` offers **`4,031.5 calls/s`**
-- **Discrete-ceiling trap (`73` GPU-h / `24h`, `120 GB` VRAM):** Picked `4` GPUs at `120,000` millicents/hr × `19h` = `9,120,000` millicents (`+21.6%` overpayment vs optimal `5` GPUs × `15h` × `100,000` = `7,500,000`).
-- **JSONL streaming:** Only emitted `1` line out of `1,000`.
+## Real Linear-Ownership Catch During Pass 2 (`v0.3.0`)
 
-### `v0.2.0` Pass 1 — Correctness, Linear Type-State & Strict JSON (Blood `0.0.25`)
+During Pass 2, moving `ValidatedWorkload` directly into the `offers_cur.next_elem()?` streaming loop was rejected at compile time by Blood `0.0.25`:
 
-- **WASM:** `166,240` bytes (`162.34 KiB`), SHA-256 `c33ed6b32bcf212037760ee09cd1cf155046710164eb87be683229069064c856`
-- **Imports:** `wasi_snapshot_preview1.{fd_read, fd_write, proc_exit}`
-- **Conformance:** **`120 / 120` (`100%`)** across all 6 categories (`0` failures)
-- **Unit & Negative tests:** `16/16` `blood test`, `4/4` negative compiler fixtures (`linear_not_consumed`, `use_after_move`, `core_fs_denied`, `core_net_denied`)
-- **Isolated WASI:**
-  - `8` offers: `3,771.0 calls/s` (`p50: 0.0771 ms`, `p95: 1.4301 ms`, `p99: 3.1461 ms`)
-  - `32` offers: `3,362.1 calls/s` (`p50: 0.1105 ms`, `p95: 1.4370 ms`, `p99: 2.8485 ms`)
-  - `64` offers: `2,834.0 calls/s` (`p50: 0.1536 ms`, `p95: 1.5718 ms`, `p99: 3.2944 ms`)
-- **Batched JSONL WASI (`1,000` lines):** `8` offers `42,680.8 lines/s` (`23.43 ms`) · `64` offers `7,861.4 lines/s` (`127.20 ms`)
-- **Native CLI (`1,000` lines):** `8` offers `40,310.4 lines/s` (`24.81 ms`) · `64` offers `9,625.0 lines/s` (`103.90 ms`)
-- **RSS:** `92.46 MB`
+```text
+[access] rejected linear_not_consumed: linear value `w` must be consumed before scope exit
+  at core/src/json_guard.blood:289:27 (offers_cur.next_elem()?)
+```
 
-Raw JSON snapshots: [`results-v0.1.0.json`](results-v0.1.0.json), [`results-v0.2.0.json`](results-v0.2.0.json).
+Because `?` can early-return `std.json.Bad` while `w` is still alive, unpacking `w` into plain validated scalars immediately on entry to `.Ready(w)` and finishing with `finish_scalars_fold(...)` closed every early-exit path cleanly.
+
+## Version Artifacts & Raw JSON
+
+- **`v0.1.0`:** SHA-256 `4d9831a886c79477202f1e1191b250b161c232d39ac09c5b585b21e248978a63` · [`results-v0.1.0.json`](results-v0.1.0.json)
+- **`v0.2.0`:** SHA-256 `c33ed6b32bcf212037760ee09cd1cf155046710164eb87be683229069064c856` · [`results-v0.2.0.json`](results-v0.2.0.json)
+- **`v0.3.0`:** SHA-256 `d69c9861e96bec25eb6ee7ca2016364d14219297580c744bcdb23620e4f63e66` · [`results-v0.3.0.json`](results-v0.3.0.json)
+- All three binaries import only `wasi_snapshot_preview1.{fd_read, fd_write, proc_exit}`.

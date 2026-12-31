@@ -1,0 +1,107 @@
+{
+  "label": "v0.3.0",
+  "wasm_bytes": 151024,
+  "wasm_kib": 147.48,
+  "wasm_sha256": "d69c9861e96bec25eb6ee7ca2016364d14219297580c744bcdb23620e4f63e66",
+  "wasi_imports": [
+    "wasi_snapshot_preview1.fd_read",
+    "wasi_snapshot_preview1.fd_write",
+    "wasi_snapshot_preview1.proc_exit"
+  ],
+  "conformance": {
+    "passed": 120,
+    "total": 120,
+    "by_category": {
+      "batch_ceiling": {
+        "pass": 25,
+        "total": 25
+      },
+      "model_vram": {
+        "pass": 20,
+        "total": 20
+      },
+      "offer_optimization": {
+        "pass": 25,
+        "total": 25
+      },
+      "validation": {
+        "pass": 20,
+        "total": 20
+      },
+      "strict_json": {
+        "pass": 20,
+        "total": 20
+      },
+      "jsonl_stream": {
+        "pass": 10,
+        "total": 10
+      }
+    },
+    "failure_count": 0,
+    "sample_failures": []
+  },
+  "calls_per_trial": 2000,
+  "warmup": 100,
+  "trials": 3,
+  "isolated_wasi": {
+    "offers_8": {
+      "total_ms": 466.68,
+      "calls_per_sec": 4285.6,
+      "p50_ms": 0.0692,
+      "p95_ms": 1.4071,
+      "p99_ms": 2.6444,
+      "min_ms": 0.0536,
+      "max_ms": 4.6424
+    },
+    "offers_32": {
+      "total_ms": 507.65,
+      "calls_per_sec": 3939.7,
+      "p50_ms": 0.084,
+      "p95_ms": 1.3569,
+      "p99_ms": 2.6731,
+      "min_ms": 0.0666,
+      "max_ms": 4.1944
+    },
+    "offers_64": {
+      "total_ms": 533.35,
+      "calls_per_sec": 3749.9,
+      "p50_ms": 0.101,
+      "p95_ms": 1.3256,
+      "p99_ms": 2.3281,
+      "min_ms": 0.0819,
+      "max_ms": 5.4342
+    }
+  },
+  "batched_jsonl_wasi": {
+    "offers_8_1000lines": {
+      "lines_requested": 1000,
+      "lines_emitted": 1000,
+      "total_ms": 7.55,
+      "lines_per_sec": 132393.6
+    },
+    "offers_64_1000lines": {
+      "lines_requested": 1000,
+      "lines_emitted": 1000,
+      "total_ms": 43.06,
+      "lines_per_sec": 23222.2
+    }
+  },
+  "native_cli": {
+    "offers_8_1000lines": {
+      "lines_requested": 1000,
+      "lines_emitted": 1000,
+      "total_ms": 13.26,
+      "lines_per_sec": 75421.6
+    },
+    "offers_64_1000lines": {
+      "lines_requested": 1000,
+      "lines_emitted": 1000,
+      "total_ms": 56.74,
+      "lines_per_sec": 17625.4
+    }
+  },
+  "rss_mb": 73.18,
+  "node_version": "v22.23.5",
+  "platform": "linux-x64",
+  "timestamp": "2026-12-31T01:18:56.907Z"
+}

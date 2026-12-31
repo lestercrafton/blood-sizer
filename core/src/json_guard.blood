@@ -1,8 +1,19 @@
 namespace core
 
-// Strict RFC 8259 / RFC 7493 JSON validation pre-pass for blood-sizer v0.2.0.
-// Rejects invalid UTF-8, lone UTF-16 surrogates, duplicate keys (including \uXXXX),
-// unknown fields on SizeRequest / OfferSpec, nesting > MAX_JSON_DEPTH, and > MAX_OFFERS arrays.
+// Zero-allocation single-pass RFC 8259 / RFC 7493 parser for blood-sizer v0.3.0.
+// Uses u32 bitmasks for O(1) duplicate/unknown key detection and streams offers
+// inline into OfferFold without allocating Vec<str> or Vec<OfferSpec>.
+
+priv const KEY_OP: u32 = 1u32
+priv const KEY_ITEMS: u32 = 2u32
+priv const KEY_SEC: u32 = 4u32
+priv const KEY_HOURS: u32 = 8u32
+priv const KEY_VRAM: u32 = 16u32
+priv const KEY_OFFERS: u32 = 32u32
+
+priv const OKEY_GPUS: u32 = 1u32
+priv const OKEY_VRAM: u32 = 2u32
+priv const OKEY_PRICE: u32 = 4u32
 
 priv fn hex_val(b: u8) -> Option<u32> {
     if b >= 48u8 && b <= 57u8 { .Some((b - 48u8).to_u32()) }
@@ -22,7 +33,9 @@ priv fn parse_hex4(raw: [u8], pos: u64) -> Option<u32> {
 
 pub fn check_surrogates(raw: [u8]) -> Option<str> {
     let n = raw.len()
-    let i: u64 = 0u64
+    let i = raw.find_byte(0u64, n, 92u8)
+    if i == n { return .None }
+    i = 0u64
     let in_str = false
     while i < n {
         let b = raw[i]
@@ -104,46 +117,68 @@ pub fn has_invalid_utf8(raw: [u8]) -> bool {
     false
 }
 
-priv fn has_dup_key(mut keys: Vec<str>, move key: str) -> bool {
-    let n = keys.len()
+priv fn raw_has_escape(raw: [u8]) -> bool {
+    raw.find_byte(0u64, raw.len(), 92u8) < raw.len()
+}
+
+priv fn root_key_bit(f: std.json.Field) -> u32 fails { std.json.Bad } {
+    if !raw_has_escape(f.key_raw) {
+        if f.key_eq("op") { return KEY_OP }
+        if f.key_eq("items") { return KEY_ITEMS }
+        if f.key_eq("sec_per_item") { return KEY_SEC }
+        if f.key_eq("available_hours") { return KEY_HOURS }
+        if f.key_eq("needed_vram_gb") { return KEY_VRAM }
+        if f.key_eq("offers") { return KEY_OFFERS }
+        return 0u32
+    }
+    let name = f.key_str()?
+    if name == "op" { return KEY_OP }
+    if name == "items" { return KEY_ITEMS }
+    if name == "sec_per_item" { return KEY_SEC }
+    if name == "available_hours" { return KEY_HOURS }
+    if name == "needed_vram_gb" { return KEY_VRAM }
+    if name == "offers" { return KEY_OFFERS }
+    0u32
+}
+
+priv fn offer_key_bit(f: std.json.Field) -> u32 fails { std.json.Bad } {
+    if !raw_has_escape(f.key_raw) {
+        if f.key_eq("gpus") { return OKEY_GPUS }
+        if f.key_eq("vram_gb") { return OKEY_VRAM }
+        if f.key_eq("price_millicents") { return OKEY_PRICE }
+        return 0u32
+    }
+    let name = f.key_str()?
+    if name == "gpus" { return OKEY_GPUS }
+    if name == "vram_gb" { return OKEY_VRAM }
+    if name == "price_millicents" { return OKEY_PRICE }
+    0u32
+}
+
+priv fn bytes_eq_str(raw: [u8], want: str) -> bool {
+    let wn = want.len()
+    if raw.len() != wn { return false }
     let i: u64 = 0u64
-    while i < n {
-        if keys[i] == key { return true }
+    while i < wn {
+        if raw[i] != want.byte(i) { return false }
         i += 1u64
     }
-    keys.push(move key)
-    false
+    true
 }
 
-priv fn is_root_field(name: str) -> bool {
-    name == "op" || name == "items" || name == "sec_per_item" || name == "available_hours" || name == "needed_vram_gb" || name == "offers"
-}
-
-priv fn is_offer_field(name: str) -> bool {
-    name == "gpus" || name == "vram_gb" || name == "price_millicents"
-}
-
-priv fn check_offer_obj(mut cur: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
-    if cur.kind()? != .Object { return .Some("bad_json") }
-    let keys: Vec<str> = []
-    loop {
-        match cur.next_field()? {
-            .None => break,
-            .Some(f) => {
-                let name = f.key_str()?
-                if !is_offer_field(name) { return .Some("unknown_field") }
-                if has_dup_key(mut keys, move name) { return .Some("duplicate_key") }
-                let v = f.value
-                if v.kind()? != .Number { return .Some("bad_json") }
-                let _ = v.as_u64()?
-            },
-        }
+priv fn op_code_of(v: std.json.Cursor) -> u8 fails { std.json.Bad } {
+    // 1 = size_workload, 2 = ping, 0 = other
+    let raw = v.as_str_raw()?
+    if !raw_has_escape(raw) {
+        if bytes_eq_str(raw, "size_workload") { return 1u8 }
+        if bytes_eq_str(raw, "ping") { return 2u8 }
+        return 0u8
     }
-    .None
+    let s = v.as_str()?
+    if s == "size_workload" { 1u8 } else if s == "ping" { 2u8 } else { 0u8 }
 }
 
-priv fn check_offers_array(mut cur: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
-    if cur.kind()? != .Array { return .Some("bad_json") }
+priv fn validate_offers_only(mut cur: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
     let count: u64 = 0u64
     loop {
         match cur.next_elem()? {
@@ -152,9 +187,20 @@ priv fn check_offers_array(mut cur: std.json.Cursor) -> Option<str> fails { std.
                 count += 1u64
                 if count > MAX_OFFERS { return .Some("too_many_offers") }
                 let e = elem
-                match check_offer_obj(mut e)? {
-                    .Some(err) => return .Some(err),
-                    .None => {},
+                if e.kind()? != .Object { return .Some("bad_json") }
+                let o_seen: u32 = 0u32
+                loop {
+                    match e.next_field()? {
+                        .None => break,
+                        .Some(f) => {
+                            let bit = offer_key_bit(f)?
+                            if bit == 0u32 { return .Some("unknown_field") }
+                            if (o_seen & bit) != 0u32 { return .Some("duplicate_key") }
+                            o_seen = o_seen | bit
+                            if f.value.kind()? != .Number { return .Some("bad_json") }
+                            let _ = f.value.as_u64()?
+                        },
+                    }
                 }
             },
         }
@@ -162,36 +208,173 @@ priv fn check_offers_array(mut cur: std.json.Cursor) -> Option<str> fails { std.
     .None
 }
 
-priv fn check_request_inner(raw: [u8]) -> Option<str> fails { std.json.Bad } {
+priv fn parse_and_size_inner(raw: [u8]) -> SizeResult fails { std.json.Bad } {
     let cur = std.json.Cursor.new(raw)
-    if cur.kind()? != .Object { return .Some("bad_json") }
-    let keys: Vec<str> = []
+    if cur.kind()? != .Object { return invalid("bad_json") }
+
+    let seen: u32 = 0u32
+    let op_kind: u8 = 0u8
+    let items: u64 = 0u64
+    let sec_per_item: u64 = 0u64
+    let available_hours: u64 = 0u64
+    let needed_vram_gb: u64 = 0u64
+    let has_offers = false
+    let offers_cur = cur
+
     loop {
         match cur.next_field()? {
             .None => break,
             .Some(f) => {
-                let name = f.key_str()?
-                if !is_root_field(name) { return .Some("unknown_field") }
-                let is_offers = name == "offers"
-                let is_op = name == "op"
-                if has_dup_key(mut keys, move name) { return .Some("duplicate_key") }
+                let bit = root_key_bit(f)?
+                if bit == 0u32 { return invalid("unknown_field") }
+                if (seen & bit) != 0u32 { return invalid("duplicate_key") }
+                seen = seen | bit
                 let v = f.value
-                if is_offers {
-                    match check_offers_array(mut v)? {
-                        .Some(err) => return .Some(err),
-                        .None => {},
-                    }
-                } else if is_op {
-                    if v.kind()? != .Str { return .Some("bad_json") }
-                    let _ = v.as_str()?
+                if bit == KEY_OP {
+                    if v.kind()? != .Str { return invalid("bad_json") }
+                    op_kind = op_code_of(v)?
+                } else if bit == KEY_ITEMS {
+                    if v.kind()? != .Number { return invalid("bad_json") }
+                    items = v.as_u64()?
+                } else if bit == KEY_SEC {
+                    if v.kind()? != .Number { return invalid("bad_json") }
+                    sec_per_item = v.as_u64()?
+                } else if bit == KEY_HOURS {
+                    if v.kind()? != .Number { return invalid("bad_json") }
+                    available_hours = v.as_u64()?
+                } else if bit == KEY_VRAM {
+                    if v.kind()? != .Number { return invalid("bad_json") }
+                    needed_vram_gb = v.as_u64()?
                 } else {
-                    if v.kind()? != .Number { return .Some("bad_json") }
-                    let _ = v.as_u64()?
+                    if v.kind()? != .Array { return invalid("bad_json") }
+                    offers_cur = v
+                    has_offers = true
+                    let sk = v
+                    sk.skip_value()?
                 }
             },
         }
     }
-    .None
+
+    if !cur.at_end() { return invalid("bad_json") }
+
+    if op_kind == 2u8 {
+        if has_offers {
+            match validate_offers_only(mut offers_cur)? {
+                .Some(err) => return invalid(err),
+                .None => {},
+            }
+        }
+        return pong()
+    }
+    if op_kind != 1u8 {
+        return invalid("bad_op")
+    }
+
+    let validated = validate_scalars(items, sec_per_item, available_hours, needed_vram_gb)
+    match validated {
+        .Invalid(err) => {
+            if has_offers {
+                match validate_offers_only(mut offers_cur)? {
+                    .Some(e) => return invalid(e),
+                    .None => {},
+                }
+            }
+            err
+        },
+        .Ready(w) => {
+            let ValidatedWorkload {
+                has_batch,
+                has_vram,
+                work_seconds,
+                total_work_hours,
+                hours,
+                gpus_by_time,
+                needed_vram_gb,
+            } = move w
+            let acc = new_offer_fold()
+            if has_offers {
+                loop {
+                    match offers_cur.next_elem()? {
+                        .None => break,
+                        .Some(elem) => {
+                            if acc.count >= MAX_OFFERS {
+                                return invalid("too_many_offers")
+                            }
+                            let e = elem
+                            if e.kind()? != .Object {
+                                return invalid("bad_json")
+                            }
+                            let o_seen: u32 = 0u32
+                            let og: u64 = 0u64
+                            let ov: u64 = 0u64
+                            let op: u64 = 0u64
+                            loop {
+                                match e.next_field()? {
+                                    .None => break,
+                                    .Some(of) => {
+                                        let obit = offer_key_bit(of)?
+                                        if obit == 0u32 {
+                                            return invalid("unknown_field")
+                                        }
+                                        if (o_seen & obit) != 0u32 {
+                                            return invalid("duplicate_key")
+                                        }
+                                        o_seen = o_seen | obit
+                                        if of.value.kind()? != .Number {
+                                            return invalid("bad_json")
+                                        }
+                                        let val = of.value.as_u64()?
+                                        if obit == OKEY_GPUS { og = val }
+                                        else if obit == OKEY_VRAM { ov = val }
+                                        else { op = val }
+                                    },
+                                }
+                            }
+                            let idx = acc.count
+                            acc.count += 1u64
+                            if og > 0u64 && og <= MAX_GPUS && op <= MAX_PRICE {
+                                acc.fleet_gpus += og
+                                let card_vram = effective_vram(ov)
+                                let by_vram = if has_vram { ceil_div(needed_vram_gb, card_vram) } else { 1u64 }
+                                let need = if gpus_by_time >= by_vram {
+                                    if gpus_by_time >= 1u64 { gpus_by_time } else { 1u64 }
+                                } else {
+                                    if by_vram >= 1u64 { by_vram } else { 1u64 }
+                                }
+                                if need <= og && need <= MAX_GPUS {
+                                    let wall_hours = if has_batch { ceil_div(work_seconds, need * 3600u64) } else { hours }
+                                    let billable_hours = if wall_hours > 0u64 { wall_hours } else { 1u64 }
+                                    let hourly = need * op
+                                    let total = hourly * billable_hours
+                                    if !acc.found || offer_beats(total, hourly, need, card_vram, acc.best_total, acc.best_hourly, acc.best_gpus, acc.best_card_vram) {
+                                        acc.found = true
+                                        acc.best_idx = idx
+                                        acc.best_total = total
+                                        acc.best_hourly = hourly
+                                        acc.best_gpus = need
+                                        acc.best_vram_gpus = by_vram
+                                        acc.best_wall = wall_hours
+                                        acc.best_card_vram = card_vram
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+            finish_scalars_fold(
+                has_batch,
+                has_vram,
+                work_seconds,
+                total_work_hours,
+                hours,
+                gpus_by_time,
+                needed_vram_gb,
+                acc,
+            )
+        },
+    }
 }
 
 pub fn eval_json_bytes(raw: [u8]) -> SizeResult {
@@ -200,28 +383,12 @@ pub fn eval_json_bytes(raw: [u8]) -> SizeResult {
         .Some(code) => return invalid(code),
         .None => {},
     }
-    let check_err: Option<str> = try {
-        check_request_inner(raw)?
+    try {
+        parse_and_size_inner(raw)?
     } catch {
         b => {
             let _ = b.offset()
-            .Some("bad_json")
+            invalid("bad_json")
         },
-    }
-    match check_err {
-        .Some(code) => return invalid(code),
-        .None => {},
-    }
-    let decoded: Option<SizeRequest> = try {
-        .Some(std.json.decode_bytes<SizeRequest>(raw)?)
-    } catch {
-        b => {
-            let _ = b.offset()
-            .None
-        },
-    }
-    match decoded {
-        .Some(req) => size_workload(req),
-        .None => invalid("bad_json"),
     }
 }
