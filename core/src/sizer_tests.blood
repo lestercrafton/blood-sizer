@@ -132,11 +132,11 @@ test "free offer wins with zero total cost" {
 }
 
 test "ping returns ok pong" {
-    let r = size_workload(SizeRequest { op: "ping", offers: [] })
+    let r = eval_json_bytes("{\"op\":\"ping\"}")
     assert r.ok && r.status == "ok" && r.reason_code == "pong"
 }
 
-test "strict json rejects unicode-escaped duplicate key" {
+test "strict json bitmask rejects unicode-escaped duplicate key" {
     let r = eval_json_bytes("{\"op\":\"size_workload\",\"needed_vram_gb\":24,\"\\u006eeeded_vram_gb\":240,\"offers\":[]}")
     assert !r.ok && r.reason_code == "duplicate_key"
 }
@@ -151,6 +151,65 @@ test "strict json rejects unknown root and offer fields" {
 test "strict json rejects lone UTF-16 surrogate" {
     let r = eval_json_bytes("{\"op\":\"size_workload\\uD800\",\"needed_vram_gb\":24,\"offers\":[]}")
     assert !r.ok && r.reason_code == "lone_surrogate"
+}
+
+test "strict json rejects trailing garbage" {
+    let r = eval_json_bytes("{\"op\":\"size_workload\",\"needed_vram_gb\":24,\"offers\":[]} trailing")
+    assert !r.ok && r.reason_code == "bad_json"
+}
+
+test "offers placed before scalars stream identically" {
+    let r = eval_json_bytes("{\"offers\":[{\"gpus\":8,\"vram_gb\":24,\"price_millicents\":100000},{\"gpus\":8,\"vram_gb\":80,\"price_millicents\":120000}],\"needed_vram_gb\":120,\"available_hours\":24,\"sec_per_item\":3600,\"items\":73,\"op\":\"size_workload\"}")
+    assert r.ok && r.has_offer && r.chosen_index == 0u64 && r.gpus == 5u64 && r.total_cost_millicents == 7500000u64
+}
+
+test "escaped op string parses identically" {
+    let r = eval_json_bytes("{\"\\u006fp\":\"\\u0070ing\"}")
+    assert r.ok && r.reason_code == "pong"
+}
+
+test "256 offers stream in O(1) memory and 257 is rejected" {
+    let b = std.bytes.Bytes.with_capacity(16384u64)
+    b.push_str("{\"op\":\"size_workload\",\"needed_vram_gb\":24,\"offers\":[")
+    let i: u64 = 0u64
+    while i < 256u64 {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"gpus\":2,\"vram_gb\":24,\"price_millicents\":")
+        b.push_u64(50000u64 - i)
+        b.push_byte(125u8)
+        i += 1u64
+    }
+    b.push_str("]}")
+    let ok256 = eval_json_bytes(b)
+    assert ok256.ok && ok256.has_offer && ok256.chosen_index == 255u64 && ok256.fleet_gpus == 512u64
+
+    let b2 = std.bytes.Bytes.with_capacity(16384u64)
+    b2.push_str("{\"op\":\"size_workload\",\"needed_vram_gb\":24,\"offers\":[")
+    let j: u64 = 0u64
+    while j < 257u64 {
+        if j > 0u64 { b2.push_byte(44u8) }
+        b2.push_str("{\"gpus\":2,\"vram_gb\":24,\"price_millicents\":50000}")
+        j += 1u64
+    }
+    b2.push_str("]}")
+    let bad257 = eval_json_bytes(b2)
+    assert !bad257.ok && bad257.reason_code == "too_many_offers"
+}
+
+test "direct Bytes JSON serializer matches std.json.encode semantically" {
+    let r = eval_json_bytes("{\"op\":\"size_workload\",\"items\":73,\"sec_per_item\":3600,\"available_hours\":24,\"needed_vram_gb\":120,\"offers\":[{\"gpus\":8,\"vram_gb\":24,\"price_millicents\":100000},{\"gpus\":8,\"vram_gb\":80,\"price_millicents\":120000}]}")
+    let fast = std.bytes.Bytes.with_capacity(512u64)
+    write_size_result(r, mut fast)
+    let std_txt = std.json.encode(r)
+    let expected = std.bytes.Bytes.with_capacity(512u64)
+    expected.push_str(std_txt)
+    expected.push_byte(10u8)
+    assert fast.len() == expected.len()
+    let i: u64 = 0u64
+    while i < fast.len() {
+        assert fast.byte(i) == expected.byte(i)
+        i += 1u64
+    }
 }
 
 test "large product executes without u64 overflow" {
@@ -169,6 +228,19 @@ test "linear ValidatedWorkload direct consumption" {
         .Ready(w) => {
             let r = size_validated(move w, [])
             assert r.ok && r.gpus == 1u64 && r.utilization_bps == 10000u64
+        },
+        .Invalid(_) => assert false,
+    }
+}
+
+test "streaming offer fold helper matches size_validated" {
+    match validate_workload("size_workload", 500u64, 2400u64, 72u64, 16u64) {
+        .Ready(w) => {
+            let acc = new_offer_fold()
+            acc = fold_offer(mut acc, w, 4u64, 24u64, 45000u64)
+            acc = fold_offer(mut acc, w, 8u64, 80u64, 160000u64)
+            let r = finish_offer_fold(move w, acc)
+            assert r.ok && r.has_offer && r.chosen_index == 1u64 && r.gpus == 5u64
         },
         .Invalid(_) => assert false,
     }
